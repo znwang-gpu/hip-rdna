@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hip-rdna"
+version = "0.1.0"
+description = "High-bandwidth HIP operators tailored for consumer/workstation AMD RDNA GPUs (RDNA3/3.5/4)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["hip_rdna*"]
