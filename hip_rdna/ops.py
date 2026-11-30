@@ -31,6 +31,7 @@ def linear(
     if (
         not x.is_cuda
         or x.dtype not in (torch.float16, torch.bfloat16)
+        or (x.numel() // x.shape[-1]) > 8
         or (
             torch.is_grad_enabled()
             and (
