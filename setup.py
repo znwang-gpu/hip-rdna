@@ -10,7 +10,6 @@ if arch:
         if a:
             hip_flags.append(f"--offload-arch={a}")
 
-# 源码已是原生 HIP，跳过 PyTorch 默认的 hipify，避免在 csrc/ 下生成 *_hip.hip 垃圾文件
 _orig_hipify = hipify_python.hipify
 hipify_python.hipify = lambda *args, **kwargs: {}
 try:
@@ -23,6 +22,7 @@ try:
                 "csrc/w4a16.hip",
                 "csrc/rmsnorm.hip",
                 "csrc/swiglu.hip",
+                "csrc/attention.hip",
             ],
             include_dirs=[os.path.abspath("csrc")],
             extra_compile_args={
@@ -36,7 +36,7 @@ finally:
 
 setup(
     name="hip-rdna",
-    version="0.3.0",
+    version="0.4.0",
     packages=find_packages(include=["hip_rdna*"]),
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},

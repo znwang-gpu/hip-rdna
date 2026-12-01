@@ -29,6 +29,10 @@ torch::Tensor fused_swiglu_w4a16_cuda(
     const torch::Tensor& qw_up,   const torch::Tensor& s_up,   const torch::Tensor& z_up,
     int64_t group_size);
 
+torch::Tensor decode_attention_gqa_cuda(
+    const torch::Tensor& q, const torch::Tensor& k_cache, const torch::Tensor& v_cache,
+    int64_t seq_len, double scale, const c10::optional<torch::Tensor>& seq_lens);
+
 }  // namespace hip_rdna
 
 TORCH_LIBRARY(hip_rdna, m) {
@@ -39,6 +43,7 @@ TORCH_LIBRARY(hip_rdna, m) {
     m.def("fused_add_rmsnorm(Tensor x, Tensor residual, Tensor weight, float eps=1e-6) -> (Tensor, Tensor)");
     m.def("fused_swiglu_linear(Tensor x, Tensor w_gate, Tensor w_up) -> Tensor");
     m.def("fused_swiglu_w4a16(Tensor x, Tensor qw_gate, Tensor s_gate, Tensor z_gate, Tensor qw_up, Tensor s_up, Tensor z_up, int group_size=128) -> Tensor");
+    m.def("decode_attention_gqa(Tensor q, Tensor k_cache, Tensor v_cache, int seq_len=0, float scale=0.0, Tensor? seq_lens=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(hip_rdna, CUDA, m) {
@@ -49,6 +54,7 @@ TORCH_LIBRARY_IMPL(hip_rdna, CUDA, m) {
     m.impl("fused_add_rmsnorm", &hip_rdna::fused_add_rmsnorm_cuda);
     m.impl("fused_swiglu_linear", &hip_rdna::fused_swiglu_linear_cuda);
     m.impl("fused_swiglu_w4a16", &hip_rdna::fused_swiglu_w4a16_cuda);
+    m.impl("decode_attention_gqa", &hip_rdna::decode_attention_gqa_cuda);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

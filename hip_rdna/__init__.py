@@ -13,6 +13,13 @@ from .w4a16 import (
     RDNAW4A16Linear,
     quantize_model_w4a16,
 )
+from .attention import decode_attention_gqa, register_hf_attention
+from .loaders import (
+    repack_awq_to_rdna,
+    repack_gptq_to_rdna,
+    load_awq_model,
+    load_gptq_model,
+)
 
 __all__ = [
     "linear",
@@ -29,6 +36,12 @@ __all__ = [
     "linear_w4a16",
     "RDNAW4A16Linear",
     "quantize_model_w4a16",
+    "decode_attention_gqa",
+    "register_hf_attention",
+    "repack_awq_to_rdna",
+    "repack_gptq_to_rdna",
+    "load_awq_model",
+    "load_gptq_model",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
