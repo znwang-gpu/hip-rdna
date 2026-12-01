@@ -1,33 +1,42 @@
 import os
 from setuptools import setup, find_packages
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+from torch.utils.hipify import hipify_python
 
 hip_flags = ["-O3", "-std=c++17"]
-# 可通过环境变量显式指定架构，例如: HIP_RDNA_ARCH=gfx1100
 arch = os.environ.get("HIP_RDNA_ARCH", "").strip()
 if arch:
     for a in arch.split(";"):
         if a:
             hip_flags.append(f"--offload-arch={a}")
 
-ext_modules = [
-    CUDAExtension(
-        name="hip_rdna._C",
-        sources=[
-            "csrc/bindings.cpp",
-            "csrc/linear.hip",
-        ],
-        include_dirs=[os.path.abspath("csrc")],
-        extra_compile_args={
-            "cxx": ["-O3", "-std=c++17"],
-            "nvcc": hip_flags,  # PyTorch BuildExtension on ROCm forwards "nvcc" flags to hipcc
-        },
-    )
-]
+# 源码已是原生 HIP，跳过 PyTorch 默认的 hipify，避免在 csrc/ 下生成 *_hip.hip 垃圾文件
+_orig_hipify = hipify_python.hipify
+hipify_python.hipify = lambda *args, **kwargs: {}
+try:
+    ext_modules = [
+        CUDAExtension(
+            name="hip_rdna._C",
+            sources=[
+                "csrc/bindings.cpp",
+                "csrc/linear.hip",
+                "csrc/w4a16.hip",
+                "csrc/rmsnorm.hip",
+                "csrc/swiglu.hip",
+            ],
+            include_dirs=[os.path.abspath("csrc")],
+            extra_compile_args={
+                "cxx": ["-O3", "-std=c++17"],
+                "nvcc": hip_flags,
+            },
+        )
+    ]
+finally:
+    hipify_python.hipify = _orig_hipify
 
 setup(
     name="hip-rdna",
-    version="0.1.0",
+    version="0.3.0",
     packages=find_packages(include=["hip_rdna*"]),
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},

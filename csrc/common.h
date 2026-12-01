@@ -6,8 +6,8 @@
 
 namespace hip_rdna {
 
-// 原生 128-bit 向量类型，支持 clang __builtin_nontemporal_load 直接生成 RDNA3/4 流式加载指令
 typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ float warp_shfl_xor(float val, int offset) {
     return __shfl_xor(val, offset);
@@ -59,6 +59,25 @@ __device__ __forceinline__ void unpack8(u32x4 v, float out[8]) {
             out[2 * i + 1] = f.y;
         }
     }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ f16x2 load_x_pair_f16(uint32_t u) {
+    if constexpr (IS_BF16) {
+        float f0 = __uint_as_float(u << 16);
+        float f1 = __uint_as_float(u & 0xFFFF0000u);
+        f16x2 out = {static_cast<_Float16>(f0), static_cast<_Float16>(f1)};
+        return out;
+    } else {
+        return *reinterpret_cast<const f16x2*>(&u);
+    }
+}
+
+// AWQ 式交错 INT4 对 -> 精确缩放后的 f16x2: ((1024 + q) + (-1024 - z)) * s = (q - z) * s
+__device__ __forceinline__ f16x2 unpack_pair_scaled(uint32_t shifted_word, f16x2 neg_bias, f16x2 scale_h2) {
+    uint32_t bits = (shifted_word & 0x000F000Fu) | 0x64006400u;
+    f16x2 h = *reinterpret_cast<const f16x2*>(&bits);
+    return (h + neg_bias) * scale_h2;
 }
 
 }  // namespace hip_rdna
