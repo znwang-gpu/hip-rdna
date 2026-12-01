@@ -4,6 +4,7 @@ High-bandwidth Wave32 HIP operators specifically engineered for consumer & works
 
 Official ROCm operator libraries (`AITER`, Composable Kernel, `hipBLASLt` tuning tables) are heavily optimized for datacenter CDNA GPUs (MI300X/MI350X), leaving consumer RDNA GPUs severely under-utilized during memory-bound LLM decoding (`M = 1..8`, long-context GQA Attention, and W4A16 quantization). **`hip-rdna`** unlocks near-metal GDDR6 bandwidth with lightweight, zero-dependency Wave32 HIP kernels and drop-in PyTorch / HuggingFace integration.
 
+![hip-rdna v0.4 Benchmarks on RX 7900 XTX](assets/hip_rdna_v04_highlights.png)
 ---
 
 ## Highlights (AMD Radeon RX 7900 XTX, 960 GB/s GDDR6)
@@ -24,6 +25,16 @@ Official ROCm operator libraries (`AITER`, Composable Kernel, `hipBLASLt` tuning
 - **Single-Operator Peak Bandwidth**:
   - **FP16/BF16 `nn.Linear`**: up to **881 GB/s** (**91.8%** of 960 GB/s peak)
   - **W4A16 (`INT4`, `group_size=128`)**: up to **867 GB/s** (`M=1`) and **797 GB/s** (`M=4`) on 32B FFN (`5120×27648`)
+
+## Under the Hood
+
+Why does `hip-rdna` achieve **805 GB/s full-model end-to-end bandwidth** (and up to **881 GB/s** single-kernel) where official ROCm libraries stall?
+
+- **Non-Temporal Streaming Loads (`u32x4`) & Infinity Cache Protection**: RX 7900 XTX features a massive 96 MB Infinity Cache (L3). Streaming >100 MB LLM weights with normal loads thrashes L2/L3 and evicts hot activation vectors (`x`). Using `__builtin_nontemporal_load` on 128-bit weight streams alone unlocks **+28.5% pure-read GDDR6 bandwidth** (`708 ? 910 GB/s`) while keeping activations resident in L1/L2.
+  *(Note: While benchmarking Triton on RDNA3, we found that Triton's AMD LLVM lowering silently drops `eviction_policy` on all AMD targets ? filed upstream as [triton-lang/triton#12966](https://github.com/triton-lang/triton/issues/12966) with a fix PR in progress.)*
+- **Native Wave32 `v_dot2_f32_f16` W4A16 & `O(1)` Scalar Accumulation**: Instead of padding skinny `M = 1..8` decode GEMVs to WMMA tile sizes or inflating VGPR pressure with vector accumulators, `w4a16.hip` unpacks 4-bit weights in-register directly into RDNA3 packed FP16 dot-product instructions (`v_dot2_f32_f16`) with scalar accumulation, sustaining high WGP occupancy to hide GDDR6 latency.
+- **4-Token Pipelined, Zero-LDS Wave32 Split-KV GQA Attention**: Eliminates HuggingFace's `repeat_kv` memory amplification and PyTorch SDPA's poor CU utilization at `M = 1`. Dynamically splits long KV sequences across all 48 WGPs / 96 CUs, overlaps 4-token KV prefetches with register-only Wave32 shuffle online softmax, and reads `seq_lens` directly from GPU memory for zero-sync **HIP Graph** capture.
+- **Zero-Concat Fused MLP & Single-Pass Norms**: `swiglu.hip` fuses Gate + Up projections and SiLU gating without concatenating weight tensors, paired with single-pass vectorized `RMSNorm` / `AddRMSNorm` (`rmsnorm.hip`), eliminating intermediate DRAM traffic and kernel launch fragmentation across 64-layer models.
 
 ---
 
