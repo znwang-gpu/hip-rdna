@@ -208,6 +208,9 @@ hip-rdna/
 - [x] **v0.3**: Single-pass `Fused RMSNorm` / `AddRMSNorm` + Zero-concat `Fused Gate+Up+SwiGLU` (16-bit & W4A16) + HF auto-patching
 - [x] **v0.4**: Wave32 Split-KV GQA Decode Attention (up to 28.5x vs SDPA) + Zero-dependency streaming AWQ & GPTQ loader
 - [ ] **v0.5**: Paged KV Cache Decode Attention, Fused QKV/RoPE, and vLLM / SGLang custom backend plugin
+- [ ] **v0.6**: Multi-GPU PCIe Custom AllReduce (dual RX 7900 XTX TP=2)
+
+Community Benchmarks Wanted for gfx1151 (Strix Halo) & gfx1201 (RX 9070 XT)
 
 ## License
 
