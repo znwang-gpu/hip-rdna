@@ -28,17 +28,17 @@ def quantize_weight_w4a16(
     w_min = w_g.amin(dim=-1)
     w_max = w_g.amax(dim=-1)
 
-    scales = ((w_max - w_min) / 15.0).clamp(min=1e-6).to(dtype)
-    zeros = (-w_min / scales.float()).round().clamp(0, 15).to(dtype)
+    scales = ((w_max - w_min) / 15.0).clamp_(min=1e-6).to(dtype)
+    zeros = (-w_min / scales.float()).round_().clamp_(0, 15).to(dtype)
 
-    q = ((w_g / scales.float().unsqueeze(-1)) + zeros.float().unsqueeze(-1)).round().clamp(0, 15).to(torch.int32)
-    q8 = q.view(N, K // 8, 8)
+    w_g.div_(scales.float().unsqueeze(-1)).add_(zeros.float().unsqueeze(-1)).round_().clamp_(0, 15)
+    q8 = w_g.to(torch.int32).view(N, K // 8, 8)
+    del w_g
     qw_ilv = (
         (q8[..., 0] << 0)  | (q8[..., 2] << 4)  | (q8[..., 4] << 8)  | (q8[..., 6] << 12) |
         (q8[..., 1] << 16) | (q8[..., 3] << 20) | (q8[..., 5] << 24) | (q8[..., 7] << 28)
     )
     return qw_ilv.contiguous(), scales.contiguous(), zeros.contiguous()
-
 
 def dequantize_w4a16(qweight: torch.Tensor, scales: torch.Tensor, zeros: torch.Tensor, group_size: int = 128) -> torch.Tensor:
     return torch.ops.hip_rdna.dequantize_w4a16(qweight, scales, zeros, group_size)

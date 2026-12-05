@@ -34,13 +34,18 @@ class RDNALinear(nn.Linear):
         return rdna_linear(input, self.weight, self.bias)
 
 
-def _is_standard_rmsnorm(module: nn.Module) -> bool:
+def _rmsnorm_weight_offset(module: nn.Module) -> Optional[float]:
     cls_name = type(module).__name__
-    if "RMSNorm" not in cls_name or "Gemma" in cls_name:
-        return False
+    if "RMSNorm" not in cls_name or "Gated" in cls_name:
+        return None
     if not hasattr(module, "weight") or not isinstance(module.weight, nn.Parameter):
-        return False
-    return hasattr(module, "variance_epsilon") or hasattr(module, "eps")
+        return None
+    if not (hasattr(module, "variance_epsilon") or hasattr(module, "eps")):
+        return None
+    # Qwen4MoeTextRMSNorm / Qwen3NextRMSNorm / GemmaRMSNorm 使用 (1.0 + weight)
+    if any(k in cls_name for k in ("Qwen4", "Qwen3Next", "Gemma")):
+        return 1.0
+    return 0.0
 
 
 def _is_swiglu_mlp(module: nn.Module) -> bool:
@@ -55,14 +60,14 @@ def _is_swiglu_mlp(module: nn.Module) -> bool:
     return True
 
 
-def _patch_rmsnorm_inplace(module: nn.Module) -> bool:
+def _patch_rmsnorm_inplace(module: nn.Module, offset: float) -> bool:
     if getattr(module, "_hip_rdna_orig_forward", None) is not None:
         return False
     eps = float(getattr(module, "variance_epsilon", getattr(module, "eps", 1e-6)))
     module._hip_rdna_orig_forward = module.forward
 
     def _fast_rmsnorm_forward(hidden_states: torch.Tensor) -> torch.Tensor:
-        return rdna_rmsnorm(hidden_states, module.weight, eps)
+        return rdna_rmsnorm(hidden_states, module.weight, eps, offset)
 
     module.forward = _fast_rmsnorm_forward
     return True
@@ -98,8 +103,9 @@ def patch_fused_modules(
     n_rms = 0
     n_mlp = 0
     for m in model.modules():
-        if fuse_rmsnorm and _is_standard_rmsnorm(m):
-            if _patch_rmsnorm_inplace(m):
+        if fuse_rmsnorm:
+            off = _rmsnorm_weight_offset(m)
+            if off is not None and _patch_rmsnorm_inplace(m, off):
                 n_rms += 1
         if fuse_swiglu and _is_swiglu_mlp(m):
             if _patch_swiglu_mlp_inplace(m):

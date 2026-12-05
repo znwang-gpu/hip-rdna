@@ -38,7 +38,8 @@ __global__ void rmsnorm_vec_kernel(
     u32x4* __restrict__ y_vec8,
     int K_vec8,
     int K,
-    float eps
+    float eps,
+    float weight_offset
 ) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -61,8 +62,7 @@ __global__ void rmsnorm_vec_kernel(
         }
     }
 
-    float total_sq = block_reduce_sum_256(sq_sum);
-    float inv_rms = rsqrtf(total_sq / static_cast<float>(K) + eps);
+    float inv_rms = rsqrtf(block_reduce_sum_256(sq_sum) / static_cast<float>(K) + eps);
 
     #pragma unroll
     for (int c = 0; c < MAX_CHUNKS; ++c) {
@@ -74,8 +74,8 @@ __global__ void rmsnorm_vec_kernel(
             u32x4 out_v;
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                uint16_t b0 = f32_to_scalar<IS_BF16>((xf[2 * p + 0] * inv_rms) * wf[2 * p + 0]);
-                uint16_t b1 = f32_to_scalar<IS_BF16>((xf[2 * p + 1] * inv_rms) * wf[2 * p + 1]);
+                uint16_t b0 = f32_to_scalar<IS_BF16>((xf[2 * p + 0] * inv_rms) * (wf[2 * p + 0] + weight_offset));
+                uint16_t b1 = f32_to_scalar<IS_BF16>((xf[2 * p + 1] * inv_rms) * (wf[2 * p + 1] + weight_offset));
                 out_v[p] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
             }
             y_row[idx] = out_v;
@@ -92,7 +92,8 @@ __global__ void add_rmsnorm_vec_kernel(
     u32x4* __restrict__ res_out_vec8,
     int K_vec8,
     int K,
-    float eps
+    float eps,
+    float weight_offset
 ) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -124,8 +125,7 @@ __global__ void add_rmsnorm_vec_kernel(
         }
     }
 
-    float total_sq = block_reduce_sum_256(sq_sum);
-    float inv_rms = rsqrtf(total_sq / static_cast<float>(K) + eps);
+    float inv_rms = rsqrtf(block_reduce_sum_256(sq_sum) / static_cast<float>(K) + eps);
 
     #pragma unroll
     for (int c = 0; c < MAX_CHUNKS; ++c) {
@@ -137,8 +137,8 @@ __global__ void add_rmsnorm_vec_kernel(
             u32x4 out_v;
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                uint16_t b0 = f32_to_scalar<IS_BF16>((sf[2 * p + 0] * inv_rms) * wf[2 * p + 0]);
-                uint16_t b1 = f32_to_scalar<IS_BF16>((sf[2 * p + 1] * inv_rms) * wf[2 * p + 1]);
+                uint16_t b0 = f32_to_scalar<IS_BF16>((sf[2 * p + 0] * inv_rms) * (wf[2 * p + 0] + weight_offset));
+                uint16_t b1 = f32_to_scalar<IS_BF16>((sf[2 * p + 1] * inv_rms) * (wf[2 * p + 1] + weight_offset));
                 out_v[p] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
             }
             norm_out_vec8[off + idx] = out_v;
@@ -152,7 +152,8 @@ __global__ void rmsnorm_fallback_kernel(
     const uint16_t* __restrict__ w_ptr,
     uint16_t* __restrict__ y_ptr,
     int K,
-    float eps
+    float eps,
+    float weight_offset
 ) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -168,11 +169,11 @@ __global__ void rmsnorm_fallback_kernel(
     for (int k = tid; k < K; k += 256) {
         float v = load_scalar_to_f32<IS_BF16>(x_row + k);
         float w = load_scalar_to_f32<IS_BF16>(w_ptr + k);
-        y_row[k] = f32_to_scalar<IS_BF16>((v * inv_rms) * w);
+        y_row[k] = f32_to_scalar<IS_BF16>((v * inv_rms) * (w + weight_offset));
     }
 }
 
-torch::Tensor rmsnorm_cuda(const torch::Tensor& x, const torch::Tensor& weight, double eps) {
+torch::Tensor rmsnorm_cuda(const torch::Tensor& x, const torch::Tensor& weight, double eps, double weight_offset) {
     TORCH_CHECK(x.is_cuda() && weight.is_cuda(), "hip_rdna::rmsnorm expects GPU tensors");
     const int64_t K = x.size(-1);
     TORCH_CHECK(weight.dim() == 1 && weight.size(0) == K, "weight must be 1D of length K");
@@ -195,33 +196,32 @@ torch::Tensor rmsnorm_cuda(const torch::Tensor& x, const torch::Tensor& weight, 
         && ((reinterpret_cast<uintptr_t>(x_c.data_ptr()) & 15) == 0)
         && ((reinterpret_cast<uintptr_t>(w_c.data_ptr()) & 15) == 0);
 
+    float woff = static_cast<float>(weight_offset);
     if (aligned && K <= 8192) {
         const int K_vec8 = static_cast<int>(K / 8);
         const auto* xp = reinterpret_cast<const u32x4*>(x_c.data_ptr());
         const auto* wp = reinterpret_cast<const u32x4*>(w_c.data_ptr());
         auto* yp = reinterpret_cast<u32x4*>(y.data_ptr());
         if (K <= 4096) {
-            if (is_bf16) rmsnorm_vec_kernel<true, 2><<<M, 256, 0, stream>>>(xp, wp, yp, K_vec8, K, static_cast<float>(eps));
-            else         rmsnorm_vec_kernel<false, 2><<<M, 256, 0, stream>>>(xp, wp, yp, K_vec8, K, static_cast<float>(eps));
+            if (is_bf16) rmsnorm_vec_kernel<true, 2><<<M, 256, 0, stream>>>(xp, wp, yp, K_vec8, K, static_cast<float>(eps), woff);
+            else         rmsnorm_vec_kernel<false, 2><<<M, 256, 0, stream>>>(xp, wp, yp, K_vec8, K, static_cast<float>(eps), woff);
         } else {
-            if (is_bf16) rmsnorm_vec_kernel<true, 4><<<M, 256, 0, stream>>>(xp, wp, yp, K_vec8, K, static_cast<float>(eps));
-            else         rmsnorm_vec_kernel<false, 4><<<M, 256, 0, stream>>>(xp, wp, yp, K_vec8, K, static_cast<float>(eps));
+            if (is_bf16) rmsnorm_vec_kernel<true, 4><<<M, 256, 0, stream>>>(xp, wp, yp, K_vec8, K, static_cast<float>(eps), woff);
+            else         rmsnorm_vec_kernel<false, 4><<<M, 256, 0, stream>>>(xp, wp, yp, K_vec8, K, static_cast<float>(eps), woff);
         }
     } else {
         const auto* xp = reinterpret_cast<const uint16_t*>(x_c.data_ptr());
         const auto* wp = reinterpret_cast<const uint16_t*>(w_c.data_ptr());
         auto* yp = reinterpret_cast<uint16_t*>(y.data_ptr());
-        if (is_bf16) rmsnorm_fallback_kernel<true><<<M, 256, 0, stream>>>(xp, wp, yp, K, static_cast<float>(eps));
-        else         rmsnorm_fallback_kernel<false><<<M, 256, 0, stream>>>(xp, wp, yp, K, static_cast<float>(eps));
+        if (is_bf16) rmsnorm_fallback_kernel<true><<<M, 256, 0, stream>>>(xp, wp, yp, K, static_cast<float>(eps), woff);
+        else         rmsnorm_fallback_kernel<false><<<M, 256, 0, stream>>>(xp, wp, yp, K, static_cast<float>(eps), woff);
     }
     return y;
 }
 
 std::tuple<torch::Tensor, torch::Tensor> fused_add_rmsnorm_cuda(
-    const torch::Tensor& x,
-    const torch::Tensor& residual,
-    const torch::Tensor& weight,
-    double eps
+    const torch::Tensor& x, const torch::Tensor& residual, const torch::Tensor& weight,
+    double eps, double weight_offset
 ) {
     TORCH_CHECK(x.sizes() == residual.sizes() && x.scalar_type() == residual.scalar_type(), "x and residual mismatch");
     const int64_t K = x.size(-1);
@@ -241,7 +241,7 @@ std::tuple<torch::Tensor, torch::Tensor> fused_add_rmsnorm_cuda(
 
     if (!aligned) {
         torch::Tensor res_out = x_c + r_c;
-        return std::make_tuple(rmsnorm_cuda(res_out, w_c, eps), res_out);
+        return std::make_tuple(rmsnorm_cuda(res_out, w_c, eps, weight_offset), res_out);
     }
 
     torch::Tensor norm_out = torch::empty_like(x_c);
@@ -250,6 +250,7 @@ std::tuple<torch::Tensor, torch::Tensor> fused_add_rmsnorm_cuda(
     if (M == 0) return std::make_tuple(norm_out, res_out);
 
     const int K_vec8 = static_cast<int>(K / 8);
+    float woff = static_cast<float>(weight_offset);
     hipStream_t stream = at::hip::getCurrentHIPStream().stream();
     const auto* xp = reinterpret_cast<const u32x4*>(x_c.data_ptr());
     const auto* rp = reinterpret_cast<const u32x4*>(r_c.data_ptr());
@@ -258,11 +259,11 @@ std::tuple<torch::Tensor, torch::Tensor> fused_add_rmsnorm_cuda(
     auto* rop = reinterpret_cast<u32x4*>(res_out.data_ptr());
 
     if (K <= 4096) {
-        if (is_bf16) add_rmsnorm_vec_kernel<true, 2><<<M, 256, 0, stream>>>(xp, rp, wp, np, rop, K_vec8, K, static_cast<float>(eps));
-        else         add_rmsnorm_vec_kernel<false, 2><<<M, 256, 0, stream>>>(xp, rp, wp, np, rop, K_vec8, K, static_cast<float>(eps));
+        if (is_bf16) add_rmsnorm_vec_kernel<true, 2><<<M, 256, 0, stream>>>(xp, rp, wp, np, rop, K_vec8, K, static_cast<float>(eps), woff);
+        else         add_rmsnorm_vec_kernel<false, 2><<<M, 256, 0, stream>>>(xp, rp, wp, np, rop, K_vec8, K, static_cast<float>(eps), woff);
     } else {
-        if (is_bf16) add_rmsnorm_vec_kernel<true, 4><<<M, 256, 0, stream>>>(xp, rp, wp, np, rop, K_vec8, K, static_cast<float>(eps));
-        else         add_rmsnorm_vec_kernel<false, 4><<<M, 256, 0, stream>>>(xp, rp, wp, np, rop, K_vec8, K, static_cast<float>(eps));
+        if (is_bf16) add_rmsnorm_vec_kernel<true, 4><<<M, 256, 0, stream>>>(xp, rp, wp, np, rop, K_vec8, K, static_cast<float>(eps), woff);
+        else         add_rmsnorm_vec_kernel<false, 4><<<M, 256, 0, stream>>>(xp, rp, wp, np, rop, K_vec8, K, static_cast<float>(eps), woff);
     }
     return std::make_tuple(norm_out, res_out);
 }

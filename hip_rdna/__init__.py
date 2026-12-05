@@ -20,6 +20,12 @@ from .loaders import (
     load_awq_model,
     load_gptq_model,
 )
+from .moe import (
+    fused_moe_w4a16,
+    quantize_3d_experts_w4a16,
+    RDNAW4A16Experts,
+    load_qwen4_w4a16,
+)
 
 __all__ = [
     "linear",
@@ -42,6 +48,12 @@ __all__ = [
     "repack_gptq_to_rdna",
     "load_awq_model",
     "load_gptq_model",
+    "fused_moe_w4a16",
+    "quantize_3d_experts_w4a16",
+    "RDNAW4A16Experts",
+    "load_qwen4_w4a16",
 ]
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
+
+from .deltanet import gated_delta_rule_decode, causal_conv1d_update, rmsnorm_gated, grouped_rmsnorm, patch_qwen4_deltanet

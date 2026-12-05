@@ -10,11 +10,11 @@ if hasattr(torch.library, "register_fake"):
         return x.new_empty(*x.shape[:-1], w.shape[0])
 
     @torch.library.register_fake("hip_rdna::rmsnorm")
-    def _rmsnorm_fake(x, weight, eps=1e-6):
+    def _rmsnorm_fake(x, weight, eps=1e-6, weight_offset=0.0):
         return torch.empty_like(x)
 
     @torch.library.register_fake("hip_rdna::fused_add_rmsnorm")
-    def _add_rmsnorm_fake(x, residual, weight, eps=1e-6):
+    def _add_rmsnorm_fake(x, residual, weight, eps=1e-6, weight_offset=0.0):
         return torch.empty_like(x), torch.empty_like(x)
 
     @torch.library.register_fake("hip_rdna::fused_swiglu_linear")
@@ -40,7 +40,7 @@ def linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] =
     return torch.ops.hip_rdna.linear(x, weight, bias)
 
 
-def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, weight_offset: float = 0.0) -> torch.Tensor:
     if (
         not x.is_cuda
         or x.dtype not in (torch.float16, torch.bfloat16)
@@ -48,17 +48,17 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.T
         or (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad))
     ):
         var = x.float().pow(2).mean(-1, keepdim=True)
-        return (x.float() * torch.rsqrt(var + eps)).to(x.dtype) * weight
-    return torch.ops.hip_rdna.rmsnorm(x, weight, float(eps))
+        return ((x.float() * torch.rsqrt(var + eps)) * (weight.float() + weight_offset)).to(x.dtype)
+    return torch.ops.hip_rdna.rmsnorm(x, weight, float(eps), float(weight_offset))
 
 
 def fused_add_rmsnorm(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, weight_offset: float = 0.0
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16) or weight.dtype != x.dtype:
         res_out = x + residual
-        return rmsnorm(res_out, weight, eps), res_out
-    return torch.ops.hip_rdna.fused_add_rmsnorm(x, residual, weight, float(eps))
+        return rmsnorm(res_out, weight, eps, weight_offset), res_out
+    return torch.ops.hip_rdna.fused_add_rmsnorm(x, residual, weight, float(eps), float(weight_offset))
 
 
 def fused_swiglu_linear(x: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor) -> torch.Tensor:
