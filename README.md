@@ -4,7 +4,7 @@ High-bandwidth Wave32 HIP operators specifically engineered for consumer & works
 
 Official ROCm operator libraries (`AITER`, Composable Kernel, `hipBLASLt` tuning tables) are heavily optimized for datacenter CDNA GPUs (MI300X/MI350X), leaving consumer RDNA GPUs severely under-utilized during memory-bound LLM decoding (`M = 1..8`, long-context GQA Attention, W4A16 quantization, Sparse MoE, GatedDeltaNet, and consumer multi-GPU PCIe communication). **`hip-rdna`** unlocks near-metal GDDR6 bandwidth with lightweight, zero-dependency Wave32 HIP kernels and drop-in PyTorch / HuggingFace integration.
 
-![hip-rdna Benchmarks on RX 7900 XTX](assets/hip_rdna_v04_highlights.png)
+![hip-rdna Benchmarks on RX 7900 XTX](assets/hip_rdna_highlights.png)
 
 ---
 
