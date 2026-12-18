@@ -32,7 +32,7 @@ def decode_attention_gqa(
         or q.dtype not in (torch.float16, torch.bfloat16)
         or q.dim() != 4
         or q.shape[2] != 1
-        or D not in (64, 128)
+        or D not in (64, 128, 256)
         or (q.shape[1] % k_cache.shape[1] != 0)
         or (q.shape[1] // k_cache.shape[1] > 16)
     ):
@@ -71,7 +71,7 @@ def register_hf_attention(name: str = "hip_rdna") -> bool:
             query.shape[2] == 1
             and attention_mask is None
             and dropout == 0.0
-            and query.shape[-1] in (64, 128)
+            and query.shape[-1] in (64, 128, 256)
             and query.is_cuda
             and query.dtype in (torch.float16, torch.bfloat16)
         ):
@@ -95,3 +95,6 @@ def register_hf_attention(name: str = "hip_rdna") -> bool:
 
     ALL_ATTENTION_FUNCTIONS[name] = _hip_rdna_hf_attn
     return True
+
+def kv_cache_update_at_pos(k_new, v_new, k_cache, v_cache, pos_gpu):
+    torch.ops.hip_rdna.kv_cache_update_at_pos(k_new, v_new, k_cache, v_cache, pos_gpu)

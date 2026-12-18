@@ -11,6 +11,12 @@ def gated_delta_rule_decode(query, key, value, g, beta, state, use_l2norm: bool 
     return torch.ops.hip_rdna.gated_delta_rule_decode(query, key, value, g, beta, state, bool(use_l2norm))
 
 
+def gated_delta_rule_verify(query, key, value, g, beta, state, state_bak, use_l2norm: bool = True):
+    return torch.ops.hip_rdna.gated_delta_rule_verify(query, key, value, g, beta, state, state_bak, bool(use_l2norm))
+
+def causal_conv1d_verify(hidden_states, conv_state, conv_bak, weight, use_silu: bool = True):
+    return torch.ops.hip_rdna.causal_conv1d_verify(hidden_states, conv_state, conv_bak, weight, bool(use_silu))
+
 def causal_conv1d_update(hidden_states, conv_state, weight, bias=None, activation="silu"):
     return torch.ops.hip_rdna.causal_conv1d_update(hidden_states, conv_state, weight, bias, activation == "silu")
 

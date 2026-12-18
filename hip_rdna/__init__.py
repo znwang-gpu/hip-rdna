@@ -54,6 +54,16 @@ __all__ = [
     "load_qwen4_w4a16",
 ]
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from .deltanet import gated_delta_rule_decode, causal_conv1d_update, rmsnorm_gated, grouped_rmsnorm, patch_qwen4_deltanet
+
+from .comm import PCIeAllReduce2GPU
+
+from .tp import load_qwen4_w4a16_tp2, shard_linear_tp2
+
+from .attention import kv_cache_update_at_pos
+
+from .deltanet import gated_delta_rule_verify, causal_conv1d_verify, hc_mix_mean, hc_inject_add
+
+from .mtp import Qwen4MTPHead, load_qwen4_mtp_head

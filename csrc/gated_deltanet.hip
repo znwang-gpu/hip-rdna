@@ -526,4 +526,221 @@ torch::Tensor hc_inject_add_cuda(
     return out;
 }
 
+// ---------------------------------------------------------------------
+// Kernel 6: Fused Multi-Step Gated Delta Rule Verify (M=2..4, 单遍读状态+寄存器内推进+直接写快照!)
+// ---------------------------------------------------------------------
+template <bool IS_BF16, int DK>
+__global__ void gated_delta_rule_verify_kernel(
+    const uint16_t* __restrict__ q_ptr,      // [B, S, H_k, DK]
+    const uint16_t* __restrict__ k_ptr,      // [B, S, H_k, DK]
+    const uint16_t* __restrict__ v_ptr,      // [B, S, H_v, DV]
+    const void* __restrict__ g_ptr,          // [B, S, H_v]
+    const void* __restrict__ beta_ptr,       // [B, S, H_v]
+    float* __restrict__ state_ptr,           // [B, H_v, DK, DV] (in-place)
+    float* __restrict__ state_bak_ptr,       // [S-1, B, H_v, DK, DV]
+    uint16_t* __restrict__ out_ptr,          // [B, S, H_v, DV]
+    int B, int S, int H_k, int H_v, int DV,
+    int g_dtype, int beta_dtype,
+    bool use_l2norm
+) {
+    constexpr int K_PER_T = DK / 4;
+    const int col_base = blockIdx.x * 32;
+    const int h_v = blockIdx.y;
+    const int b = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int tid_col = tid & 31;
+    const int tid_k = tid >> 5;
+    const int col = col_base + tid_col;
+    const int h_k = h_v / (H_v / H_k);
+
+    __shared__ float sq[DK];
+    __shared__ float sk[DK];
+    __shared__ float smem_norm[8];
+    __shared__ float smem_red[4][32];
+
+    const int64_t bh = static_cast<int64_t>(b) * H_v + h_v;
+    const int64_t head_elems = static_cast<int64_t>(DK) * DV;
+    const int64_t total_state_elems = static_cast<int64_t>(B) * H_v * head_elems;
+    float* st_head = state_ptr + bh * head_elems;
+    const int k_start = tid_k * K_PER_T;
+
+    // 1. 只从显存读取 1 遍 state 到寄存器 s_reg[32]!
+    float s_reg[K_PER_T];
+    if (col < DV) {
+        #pragma unroll 4
+        for (int r = 0; r < K_PER_T; ++r) {
+            s_reg[r] = st_head[(k_start + r) * DV + col];
+        }
+    }
+
+    // 2. 在寄存器内连续推进全部 S 步验证 token
+    for (int t = 0; t < S; ++t) {
+        int64_t qk_base = ((static_cast<int64_t>(b) * S + t) * H_k + h_k) * DK;
+        float qv = (tid < DK) ? load_scalar_to_f32<IS_BF16>(q_ptr + qk_base + tid) : 0.0f;
+        float kv = (tid < DK) ? load_scalar_to_f32<IS_BF16>(k_ptr + qk_base + tid) : 0.0f;
+
+        if (use_l2norm) {
+            float q2 = qv * qv, k2 = kv * kv;
+            q2 += warp_shfl_xor(q2, 16); k2 += warp_shfl_xor(k2, 16);
+            q2 += warp_shfl_xor(q2, 8);  k2 += warp_shfl_xor(k2, 8);
+            q2 += warp_shfl_xor(q2, 4);  k2 += warp_shfl_xor(k2, 4);
+            q2 += warp_shfl_xor(q2, 2);  k2 += warp_shfl_xor(k2, 2);
+            q2 += warp_shfl_xor(q2, 1);  k2 += warp_shfl_xor(k2, 1);
+            if (tid_col == 0) {
+                smem_norm[tid_k] = q2;
+                smem_norm[4 + tid_k] = k2;
+            }
+            __syncthreads();
+            qv *= rsqrtf(smem_norm[0] + smem_norm[1] + smem_norm[2] + smem_norm[3] + 1e-6f);
+            kv *= rsqrtf(smem_norm[4] + smem_norm[5] + smem_norm[6] + smem_norm[7] + 1e-6f);
+        }
+        qv *= rsqrtf(static_cast<float>(DK));
+        if (tid < DK) { sq[tid] = qv; sk[tid] = kv; }
+        __syncthreads();
+
+        int64_t btv = (static_cast<int64_t>(b) * S + t) * H_v + h_v;
+        float decay = __expf(load_any_f32(g_ptr, btv, g_dtype));
+        float b_val = load_any_f32(beta_ptr, btv, beta_dtype);
+        float v_col = (col < DV) ? load_scalar_to_f32<IS_BF16>(v_ptr + btv * DV + col) : 0.0f;
+
+        float kv_part = 0.0f;
+        if (col < DV) {
+            #pragma unroll 4
+            for (int r = 0; r < K_PER_T; ++r) {
+                float sv = s_reg[r] * decay;
+                s_reg[r] = sv;
+                kv_part = fmaf(sv, sk[k_start + r], kv_part);
+            }
+        }
+        smem_red[tid_k][tid_col] = kv_part;
+        __syncthreads();
+        float kv_mem = smem_red[0][tid_col] + smem_red[1][tid_col] + smem_red[2][tid_col] + smem_red[3][tid_col];
+        float delta = (v_col - kv_mem) * b_val;
+
+        float o_part = 0.0f;
+        float* dst_st = (t < S - 1) ? (state_bak_ptr + static_cast<int64_t>(t) * total_state_elems + bh * head_elems) : st_head;
+        if (col < DV) {
+            #pragma unroll 4
+            for (int r = 0; r < K_PER_T; ++r) {
+                int ki = k_start + r;
+                float sv = fmaf(sk[ki], delta, s_reg[r]);
+                s_reg[r] = sv;
+                dst_st[ki * DV + col] = sv;
+                o_part = fmaf(sv, sq[ki], o_part);
+            }
+        }
+        __syncthreads();
+        smem_red[tid_k][tid_col] = o_part;
+        __syncthreads();
+        if (tid_k == 0 && col < DV) {
+            float o_val = smem_red[0][tid_col] + smem_red[1][tid_col] + smem_red[2][tid_col] + smem_red[3][tid_col];
+            out_ptr[btv * DV + col] = f32_to_scalar<IS_BF16>(o_val);
+        }
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------
+// Kernel 7: Fused Multi-Step Causal Conv1d Verify (M=2..4, 单遍更新+写快照!)
+// ---------------------------------------------------------------------
+template <bool IS_BF16>
+__global__ void causal_conv1d_verify_kernel(
+    const uint16_t* __restrict__ x_ptr,       // [B, D, S]
+    uint16_t* __restrict__ state_ptr,         // [B, D, state_len] (in-place)
+    uint16_t* __restrict__ state_bak_ptr,     // [S-1, B, D, state_len]
+    const uint16_t* __restrict__ w_ptr,       // [D, W]
+    uint16_t* __restrict__ out_ptr,           // [B, D, S]
+    int B, int D, int S, int state_len, int W,
+    bool use_silu
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (c >= D) return;
+
+    const size_t st_off = (static_cast<size_t>(b) * D + c) * state_len;
+    const size_t total_st = static_cast<size_t>(B) * D * state_len;
+    uint16_t* st = state_ptr + st_off;
+    const uint16_t* xr = x_ptr + (static_cast<size_t>(b) * D + c) * S;
+    uint16_t* yr = out_ptr + (static_cast<size_t>(b) * D + c) * S;
+
+    float buf[14];  // state_len(<=8) + S(<=6)
+    for (int i = 0; i < state_len; ++i) buf[i] = load_scalar_to_f32<IS_BF16>(st + i);
+    for (int t = 0; t < S; ++t) buf[state_len + t] = load_scalar_to_f32<IS_BF16>(xr + t);
+
+    float wv[8];
+    const uint16_t* wc = w_ptr + static_cast<size_t>(c) * W;
+    for (int i = 0; i < W; ++i) wv[i] = load_scalar_to_f32<IS_BF16>(wc + i);
+
+    int base_start = state_len + 1 - W;
+    for (int t = 0; t < S; ++t) {
+        float acc = 0.0f;
+        for (int i = 0; i < W; ++i) acc = fmaf(buf[t + base_start + i], wv[i], acc);
+        if (use_silu) acc = fast_silu(acc);
+        yr[t] = f32_to_scalar<IS_BF16>(acc);
+
+        uint16_t* dst = (t < S - 1) ? (state_bak_ptr + static_cast<size_t>(t) * total_st + st_off) : st;
+        for (int i = 0; i < state_len; ++i) dst[i] = f32_to_scalar<IS_BF16>(buf[t + 1 + i]);
+    }
+}
+
+torch::Tensor gated_delta_rule_verify_cuda(
+    const torch::Tensor& query, const torch::Tensor& key, const torch::Tensor& value,
+    const torch::Tensor& g, const torch::Tensor& beta,
+    torch::Tensor& state, torch::Tensor& state_bak, bool use_l2norm
+) {
+    const int64_t B = query.size(0), S = query.size(1), H_k = query.size(2), DK = query.size(3);
+    const int64_t H_v = value.size(2), DV = value.size(3);
+    TORCH_CHECK(S >= 2 && S <= 8 && DK == 128, "Verify expects 2<=S<=8, DK=128");
+    const at::DeviceGuard dg(query.device());
+    torch::Tensor q_c = query.is_contiguous() ? query : query.contiguous();
+    torch::Tensor k_c = key.is_contiguous() ? key : key.contiguous();
+    torch::Tensor v_c = value.is_contiguous() ? value : value.contiguous();
+    torch::Tensor g_c = g.is_contiguous() ? g : g.contiguous();
+    torch::Tensor b_c = beta.is_contiguous() ? beta : beta.contiguous();
+    torch::Tensor out = torch::empty_like(v_c);
+    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+    dim3 grid((DV + 31) / 32, H_v, B);
+    if (q_c.scalar_type() == torch::kBFloat16) {
+        gated_delta_rule_verify_kernel<true, 128><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(q_c.data_ptr()), reinterpret_cast<const uint16_t*>(k_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(v_c.data_ptr()), g_c.data_ptr(), b_c.data_ptr(),
+            state.data_ptr<float>(), state_bak.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()),
+            B, S, H_k, H_v, DV, dtype_to_tag(g_c.scalar_type()), dtype_to_tag(b_c.scalar_type()), use_l2norm);
+    } else {
+        gated_delta_rule_verify_kernel<false, 128><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(q_c.data_ptr()), reinterpret_cast<const uint16_t*>(k_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(v_c.data_ptr()), g_c.data_ptr(), b_c.data_ptr(),
+            state.data_ptr<float>(), state_bak.data_ptr<float>(), reinterpret_cast<uint16_t*>(out.data_ptr()),
+            B, S, H_k, H_v, DV, dtype_to_tag(g_c.scalar_type()), dtype_to_tag(b_c.scalar_type()), use_l2norm);
+    }
+    return out;
+}
+
+torch::Tensor causal_conv1d_verify_cuda(
+    const torch::Tensor& hidden_states, torch::Tensor& conv_state, torch::Tensor& conv_bak,
+    const torch::Tensor& weight, bool use_silu
+) {
+    const int64_t B = hidden_states.size(0), D = hidden_states.size(1), S = hidden_states.size(2);
+    const int64_t state_len = conv_state.size(-1), W = weight.size(-1);
+    TORCH_CHECK(S >= 2 && S <= 6 && state_len <= 8, "Invalid conv1d_verify shape");
+    const at::DeviceGuard dg(hidden_states.device());
+    torch::Tensor x_c = hidden_states.is_contiguous() ? hidden_states : hidden_states.contiguous();
+    torch::Tensor w_c = (weight.scalar_type() == x_c.scalar_type()) ? weight.contiguous() : weight.to(x_c.scalar_type()).contiguous();
+    torch::Tensor out = torch::empty_like(x_c);
+    hipStream_t stream = at::hip::getCurrentHIPStream().stream();
+    dim3 grid((D + 255) / 256, B);
+    if (x_c.scalar_type() == torch::kBFloat16) {
+        causal_conv1d_verify_kernel<true><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(x_c.data_ptr()), reinterpret_cast<uint16_t*>(conv_state.data_ptr()),
+            reinterpret_cast<uint16_t*>(conv_bak.data_ptr()), reinterpret_cast<const uint16_t*>(w_c.data_ptr()),
+            reinterpret_cast<uint16_t*>(out.data_ptr()), B, D, S, state_len, W, use_silu);
+    } else {
+        causal_conv1d_verify_kernel<false><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(x_c.data_ptr()), reinterpret_cast<uint16_t*>(conv_state.data_ptr()),
+            reinterpret_cast<uint16_t*>(conv_bak.data_ptr()), reinterpret_cast<const uint16_t*>(w_c.data_ptr()),
+            reinterpret_cast<uint16_t*>(out.data_ptr()), B, D, S, state_len, W, use_silu);
+    }
+    return out;
+}
+
 }  // namespace hip_rdna

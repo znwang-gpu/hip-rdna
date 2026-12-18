@@ -24,6 +24,7 @@ try:
                 "csrc/swiglu.hip",
                 "csrc/attention.hip",
                 "csrc/gated_deltanet.hip",
+                "csrc/comm_pcie.hip",
                 "csrc/moe_w4a16.hip",
             ],
             include_dirs=[os.path.abspath("csrc")],
@@ -38,7 +39,7 @@ finally:
 
 setup(
     name="hip-rdna",
-    version="0.5.0",
+    version="0.6.0",
     packages=find_packages(include=["hip_rdna*"]),
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},
